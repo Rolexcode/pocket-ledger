@@ -19,10 +19,14 @@ export async function listAccounts(userId: string): Promise<LedgerAccount[]> {
     ),
   );
 
-  return result.docs.map((item) => ({
-    id: item.id,
-    ...item.data(),
-  })) as LedgerAccount[];
+  return result.docs.map((item) => {
+    const data = item.data();
+    return {
+      id: item.id,
+      ...data,
+      balanceMinor: data.balanceMinor ?? data.openingBalanceMinor ?? 0,
+    };
+  }) as LedgerAccount[];
 }
 
 export async function saveAccount(
@@ -32,6 +36,8 @@ export async function saveAccount(
     name: string;
     kind: LedgerAccount["kind"];
     openingBalanceMinor?: number;
+    /** Explicit current balance; defaults to opening balance for new accounts. */
+    balanceMinor?: number;
     currency?: string;
   },
 ) {
@@ -49,6 +55,11 @@ export async function saveAccount(
       name,
       kind: account.kind,
       openingBalanceMinor: account.openingBalanceMinor ?? 0,
+      ...(account.balanceMinor !== undefined
+        ? { balanceMinor: account.balanceMinor }
+        : account.id
+          ? {}
+          : { balanceMinor: account.openingBalanceMinor ?? 0 }),
       currency: account.currency ?? "NGN",
       archived: false,
     },
