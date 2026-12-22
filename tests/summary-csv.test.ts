@@ -49,7 +49,7 @@ function tx(partial: Partial<TransactionRecord>): TransactionRecord {
 }
 
 describe("summarise", () => {
-  it("separates income, expenses and savings transfers", () => {
+  it("separates income, expenses and savings (save entries)", () => {
     const summary = summarise(
       [
         tx({ kind: "income", amountMinor: 500_000, fromAccountId: null, toAccountId: "cash" }),
@@ -107,5 +107,31 @@ describe("transactionsToCsv", () => {
     expect(lines[1]).toContain("100.50");
     expect(lines[1]).toContain("10050");
     expect(lines[1]).toContain("Cash");
+  });
+
+  it("exports save entries as kind=save, legacy moves stay transfer", () => {
+    const csv = transactionsToCsv(
+      [
+        tx({
+          description: "Savings",
+          kind: "transfer",
+          categoryId: null,
+          fromAccountId: "cash",
+          toAccountId: "savings",
+        }),
+        tx({
+          description: "Moved to Cash",
+          kind: "transfer",
+          categoryId: null,
+          fromAccountId: "savings",
+          toAccountId: "cash",
+        }),
+      ],
+      [],
+      accounts,
+    );
+    const lines = csv.trim().split("\n");
+    expect(lines[1]).toContain(",save,");
+    expect(lines[2]).toContain(",transfer,");
   });
 });

@@ -1,3 +1,4 @@
+import { csvEntryKind } from "./entry-kind";
 import type { LedgerAccount, LedgerCategory, TransactionRecord } from "./types";
 
 function escapeCell(value: string): string {
@@ -18,6 +19,7 @@ export function transactionsToCsv(
 ): string {
   const categoryName = new Map(categories.map((c) => [c.id, c.name]));
   const accountName = new Map(accounts.map((a) => [a.id, a.name]));
+  const accountKind = new Map(accounts.map((a) => [a.id, a.kind]));
 
   const header = [
     "date",
@@ -39,7 +41,7 @@ export function transactionsToCsv(
       [
         tx.occurredAt.toISOString(),
         tx.description,
-        tx.kind,
+        csvEntryKind(tx, accountKind),
         tx.categoryId ? categoryName.get(tx.categoryId) ?? "" : "",
         (tx.amountMinor / 100).toFixed(2),
         String(tx.amountMinor),

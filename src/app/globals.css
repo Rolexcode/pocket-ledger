@@ -29,8 +29,8 @@
   --income: #0c7a4b;
   --expense: #b3402e;
   --expense-soft: #faeae6;
-  --transfer: #5b5bd6;
-  --transfer-soft: #ebebfb;
+  --moved: #5b5bd6;
+  --moved-soft: #ebebfb;
   --savings: #9a6a00;
   --savings-soft: #f7eed3;
   --danger: #b3261e;
@@ -63,8 +63,8 @@
   --income: #4cc98a;
   --expense: #f08a76;
   --expense-soft: #38211c;
-  --transfer: #a5a5f5;
-  --transfer-soft: #23233d;
+  --moved: #a5a5f5;
+  --moved-soft: #23233d;
   --savings: #e3b959;
   --savings-soft: #33290f;
   --danger: #f28b82;

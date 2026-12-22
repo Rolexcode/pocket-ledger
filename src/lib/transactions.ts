@@ -54,10 +54,10 @@ export function validateTransaction(input: CreateTransactionInput) {
     throw new Error("Choose the account this income lands in.");
   }
   if (input.kind === "transfer" && (!input.fromAccountId || !input.toAccountId)) {
-    throw new Error("Choose both the account money leaves and the account it enters.");
+    throw new Error("Choose where the money comes from and where it goes.");
   }
   if (input.kind === "transfer" && input.fromAccountId === input.toAccountId) {
-    throw new Error("A transfer must move money between two different accounts.");
+    throw new Error("Money must move between two different accounts — pick a different account to save from.");
   }
 }
 
