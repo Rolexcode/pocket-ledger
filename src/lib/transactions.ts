@@ -10,6 +10,7 @@ import {
   serverTimestamp,
   startAfter,
   Timestamp,
+  where,
   writeBatch,
   type DocumentSnapshot,
   type Firestore,
@@ -17,6 +18,7 @@ import {
 } from "firebase/firestore";
 import { requireFirebase } from "./firebase";
 import { monthKey } from "./summary";
+import { accountBalanceDeltas } from "./balance";
 import type {
   CreateTransactionInput,
   MonthlySummary,
@@ -42,6 +44,14 @@ export function validateTransaction(input: CreateTransactionInput) {
   }
   if (!Number.isSafeInteger(input.amountMinor) || input.amountMinor <= 0) {
     throw new Error("Amount must be a positive whole number of minor currency units.");
+  }
+  // Bank-like guarantee: every entry must name the account it moves, or
+  // it would count in summaries without changing any balance.
+  if (input.kind === "expense" && !input.fromAccountId) {
+    throw new Error("Choose the account this expense comes from.");
+  }
+  if (input.kind === "income" && !input.toAccountId) {
+    throw new Error("Choose the account this income lands in.");
   }
   if (input.kind === "transfer" && (!input.fromAccountId || !input.toAccountId)) {
     throw new Error("Choose both the account money leaves and the account it enters.");
@@ -71,27 +81,10 @@ function applyEffects(
 ) {
   const amount = movement.amountMinor * sign;
 
-  if (movement.kind === "expense" && movement.fromAccountId) {
-    batch.update(doc(db, "users", userId, "accounts", movement.fromAccountId), {
-      balanceMinor: increment(-amount),
+  for (const delta of accountBalanceDeltas(movement, sign)) {
+    batch.update(doc(db, "users", userId, "accounts", delta.accountId), {
+      balanceMinor: increment(delta.deltaMinor),
     });
-  }
-  if (movement.kind === "income" && movement.toAccountId) {
-    batch.update(doc(db, "users", userId, "accounts", movement.toAccountId), {
-      balanceMinor: increment(amount),
-    });
-  }
-  if (movement.kind === "transfer") {
-    if (movement.fromAccountId) {
-      batch.update(doc(db, "users", userId, "accounts", movement.fromAccountId), {
-        balanceMinor: increment(-amount),
-      });
-    }
-    if (movement.toAccountId) {
-      batch.update(doc(db, "users", userId, "accounts", movement.toAccountId), {
-        balanceMinor: increment(amount),
-      });
-    }
   }
 
   const month = monthKey(movement.occurredAt);
@@ -202,6 +195,28 @@ export async function listTransactionsPage(
         ? result.docs[result.docs.length - 1]
         : null,
   };
+}
+
+/**
+ * Transactions inside [start, end) — used for the Today card, which needs
+ * every entry today even if more than one page was logged. Range + orderBy
+ * on the same field needs no composite index.
+ */
+export async function listTransactionsInRange(
+  userId: string,
+  start: Date,
+  end: Date,
+): Promise<TransactionRecord[]> {
+  const { db } = requireFirebase();
+  const result = await getDocs(
+    query(
+      transactionsCollection(db, userId),
+      where("occurredAt", ">=", Timestamp.fromDate(start)),
+      where("occurredAt", "<", Timestamp.fromDate(end)),
+      orderBy("occurredAt", "desc"),
+    ),
+  );
+  return result.docs.map(toRecord);
 }
 
 /** Full list, page by page. Used only for CSV export, never on dashboard load. */

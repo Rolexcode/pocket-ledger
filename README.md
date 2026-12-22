@@ -5,8 +5,9 @@ A simple personal ledger for tracking everyday money with as little friction as 
 ## How it works
 
 - **Sign in with Google** (primary) or email/password. Firebase Auth creates the account; every user's data lives under `users/{uid}` and Firestore rules block access to anyone else's.
-- **Website dashboard:** balances, money in/out/left, savings, add/edit/delete transactions, categories, accounts, period summary (this month / last month / all time), CSV export.
-- **Telegram bot:** send `bike 100`, the bot suggests the category you last used for "bike", you tap once to confirm. Also `+ freelance 35000` (income), `save 5000` (cash → savings), `transfer 5000 from bank to savings`, `/balance`, `/help`. Amounts accept `2.5k` / `1.2m`.
+- **Website dashboard:** balances, money in/out/left, savings, add/edit/delete transactions, categories, accounts, period summary (this month / last month / all time), CSV export. A **Today** card shows how much you started today with, what came in and went out today, and what is available now, per account (opening → current).
+- **Telegram bot:** send `bike 100`, the bot suggests the category you last used for "bike", you tap once to confirm. Also `+ freelance 35000` (income), `save 5000` (cash → savings), `transfer 5000 from bank to savings`, `/balance`, `/today` (starting balance + today so far), `/help`. Amounts accept `2.5k` / `1.2m`.
+- **Balances behave like a bank account:** income adds to the account it lands in, expenses deduct from the account they leave, transfers move money between accounts (into Savings = set aside, back out = available again). Balances are persistent and simply roll over at midnight — a new day starts with yesterday's closing balance. "Starting today" is derived from the current balance minus today's movements; nothing resets and no daily snapshot is stored.
 - **No built-in AI analysis:** export the categorised CSV and analyse it with any tool or assistant.
 - Income, expenses and transfers/savings are separate kinds. A transfer is never counted as income or expense.
 - Amounts are integer minor units (kobo) — no floating-point money.
