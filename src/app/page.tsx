@@ -52,6 +52,8 @@ import {
   updateTransaction,
 } from "@/lib/transactions";
 import { transactionsToCsv } from "@/lib/csv";
+import { isClearConfirmed } from "@/lib/reset";
+import { resetLedger } from "@/lib/reset-ledger";
 import { formatMoney, minorToInput, parseAmountToMinor } from "@/lib/money";
 import { currentMonthKey, previousMonthKey, type Period } from "@/lib/summary";
 import { lagosDateKey, lagosDayRange, summariseDay } from "@/lib/day";
@@ -194,6 +196,8 @@ export default function Home() {
   const [newAccountKind, setNewAccountKind] =
     useState<LedgerAccount["kind"]>("cash");
   const [openingBalance, setOpeningBalance] = useState("");
+  const [clearInput, setClearInput] = useState("");
+  const [clearDone, setClearDone] = useState<string | null>(null);
 
   useEffect(() => {
     if (!loading && !user) router.replace("/login");
@@ -573,6 +577,32 @@ export default function Home() {
       setNewAccount("");
       setOpeningBalance("");
       await reload();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClearAll() {
+    if (!user || !isClearConfirmed(clearInput)) return;
+    if (
+      !window.confirm(
+        "Delete ALL entries and reset every balance to ₦0? Accounts, categories and your Telegram link stay. This cannot be undone.",
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setClearDone(null);
+    try {
+      const deleted = await resetLedger(user.uid);
+      setClearInput("");
+      setClearDone(
+        `Cleared — ${deleted} ${deleted === 1 ? "entry" : "entries"} deleted, balances are ₦0. Enter your real values now.`,
+      );
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not clear entries.");
     } finally {
       setBusy(false);
     }
@@ -1436,6 +1466,49 @@ export default function Home() {
             </p>
           </section>
         </div>
+
+        {/* Danger zone: fresh start */}
+        <section
+          aria-label="Clear all entries"
+          className="animate-rise mt-6 rounded-[var(--radius-card)] border border-[var(--danger)]/30 bg-[var(--surface)] p-5 shadow-[var(--shadow-card)] sm:p-6"
+        >
+          <h2 className="text-base font-bold tracking-tight text-[var(--danger)]">
+            Start fresh
+          </h2>
+          <p className="mt-1 max-w-xl text-sm leading-relaxed text-[var(--muted)]">
+            Clear all entries and reset every balance to ₦0, ready for real
+            values. Your accounts, categories and Telegram link are kept.
+            This cannot be undone. Type{" "}
+            <strong className="text-[var(--ink-2)]">CLEAR</strong> to enable
+            the button.
+          </p>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <label className="sr-only" htmlFor="clear-confirm">
+              Type CLEAR to confirm
+            </label>
+            <input
+              id="clear-confirm"
+              value={clearInput}
+              onChange={(e) => setClearInput(e.target.value)}
+              placeholder="Type CLEAR"
+              autoComplete="off"
+              className="min-h-11 w-44 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5 text-[15px] font-semibold uppercase tracking-widest placeholder:font-normal placeholder:normal-case placeholder:tracking-normal"
+            />
+            <button
+              type="button"
+              onClick={() => void handleClearAll()}
+              disabled={busy || !isClearConfirmed(clearInput)}
+              className="min-h-11 rounded-full bg-[var(--danger)] px-5 text-sm font-semibold text-white transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {busy ? "Clearing…" : "Clear all entries"}
+            </button>
+          </div>
+          {clearDone && (
+            <p role="status" className="mt-3 text-sm font-semibold text-[var(--accent-ink)]">
+              {clearDone}
+            </p>
+          )}
+        </section>
 
         <p className="mt-10 text-center text-[13px] text-[var(--muted)]">
           A quiet place to keep track. No noise, no judgement.

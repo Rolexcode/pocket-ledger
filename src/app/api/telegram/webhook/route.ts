@@ -9,6 +9,7 @@ import { formatMoney } from "@/lib/money";
 import { monthKey } from "@/lib/summary";
 import { formatTodayMessage } from "@/lib/day";
 import { accountBalanceDeltas } from "@/lib/balance";
+import { chunkIds } from "@/lib/reset";
 import {
   categoriesForEntryKind,
   missingDefaultCategories,
@@ -89,6 +90,7 @@ const HELP_TEXT = [
   "",
   "/balance   account balances",
   "/today     starting balance + today so far",
+  "/clearall  delete all entries, balances to zero (asks first)",
   "/help      this message",
   "",
   "Amounts accept 2.5k and 1.2m. I always ask you to confirm before saving — nothing is recorded until you tap.",
@@ -452,6 +454,37 @@ async function confirmPending(
   );
 }
 
+/** Clear-all: entries + summaries deleted, balances zeroed, link kept. */
+async function resetLedgerServer(uid: string, telegramId: number) {
+  const db = getAdminDb();
+  let deleted = 0;
+  for (const sub of ["transactions", "monthlySummaries"] as const) {
+    for (;;) {
+      const snapshot = await db
+        .collection("users").doc(uid).collection(sub).limit(400).get();
+      if (snapshot.empty) break;
+      for (const chunk of chunkIds(snapshot.docs)) {
+        const batch = db.batch();
+        for (const document of chunk) batch.delete(document.ref);
+        await batch.commit();
+        if (sub === "transactions") deleted += chunk.length;
+      }
+      if (snapshot.docs.length < 400) break;
+    }
+  }
+  const accounts = await db
+    .collection("users").doc(uid).collection("accounts").get();
+  for (const chunk of chunkIds(accounts.docs)) {
+    const batch = db.batch();
+    for (const account of chunk) {
+      batch.update(account.ref, { balanceMinor: 0, openingBalanceMinor: 0 });
+    }
+    await batch.commit();
+  }
+  await db.collection("telegramPending").doc(String(telegramId)).delete();
+  return deleted;
+}
+
 export async function POST(request: Request) {
   const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
   if (
@@ -490,7 +523,26 @@ export async function POST(request: Request) {
       await telegramApi("answerCallbackQuery", {
         callback_query_id: callback.id,
       });
-      if (data === "cancel") {
+      if (data === "clearall-confirm" || data === "clearall-cancel") {
+        if (data === "clearall-cancel") {
+          await sendTelegramMessage(chatId, "Cancelled. Nothing was cleared.");
+        } else {
+          const linkSnapshot = await getAdminDb()
+            .collection("telegramUsers")
+            .doc(String(callback.from.id))
+            .get();
+          const uid = linkSnapshot.data()?.uid as string | undefined;
+          if (!uid) {
+            await sendTelegramMessage(chatId, "Not linked — nothing cleared.");
+          } else {
+            const deleted = await resetLedgerServer(uid, callback.from.id);
+            await sendTelegramMessage(
+              chatId,
+              `Cleared. ${deleted} ${deleted === 1 ? "entry" : "entries"} deleted, all balances are now ₦0. Accounts, categories and this link are kept. Start entering real values.`,
+            );
+          }
+        }
+      } else if (data === "cancel") {
         await getAdminDb()
           .collection("telegramPending")
           .doc(String(callback.from.id))
@@ -573,6 +625,20 @@ export async function POST(request: Request) {
         await sendTelegramMessage(chatId, formatTodayMessage(today));
         break;
       }
+      case "clearall":
+        await sendTelegramMessage(
+          chatId,
+          "Clear ALL entries and reset every balance to ₦0? Accounts, categories and this link stay. This cannot be undone.",
+          {
+            inline_keyboard: [
+              [
+                { text: "🗑 Yes, clear all", callback_data: "clearall-confirm" },
+                { text: "✖️ Keep my entries", callback_data: "clearall-cancel" },
+              ],
+            ],
+          },
+        );
+        break;
       case "entry":
         await handleEntry(chatId, telegramId, uid, command.entry);
         break;

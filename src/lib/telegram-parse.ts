@@ -18,6 +18,7 @@ export type TelegramCommand =
   | { type: "link"; code: string }
   | { type: "balance" }
   | { type: "today" }
+  | { type: "clearall" }
   | { type: "entry"; entry: ParsedTelegramEntry }
   | { type: "unknown"; text: string };
 
@@ -88,6 +89,7 @@ export function parseTelegramMessage(raw: string): TelegramCommand {
   if (commandWord === "/help") return { type: "help" };
   if (commandWord === "/balance") return { type: "balance" };
   if (commandWord === "/today") return { type: "today" };
+  if (commandWord === "/clearall") return { type: "clearall" };
   if (commandWord === "/id" || commandWord === "/whoami") return { type: "id" };
   if (commandWord === "/unlink") return { type: "unlink" };
 
