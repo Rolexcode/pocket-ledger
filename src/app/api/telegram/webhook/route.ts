@@ -7,6 +7,11 @@ import {
 } from "@/lib/telegram-access";
 import { formatMoney } from "@/lib/money";
 import { monthKey } from "@/lib/summary";
+import { formatTodayMessage } from "@/lib/day";
+import { accountBalanceDeltas } from "@/lib/balance";
+import type { TransactionKind } from "@/lib/types";
+import { loadDaySummaries } from "@/lib/server/day-ledger";
+import { sendTelegramMessage, telegramApi } from "@/lib/server/telegram";
 
 /**
  * Telegram webhook, hosted inside this Next.js app (one deploy).
@@ -66,31 +71,6 @@ type CategoryDoc = {
   archived?: boolean;
 };
 
-async function telegramApi(method: string, payload: Record<string, unknown>) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  if (!token) throw new Error("TELEGRAM_BOT_TOKEN is not set.");
-  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok) {
-    console.error(`Telegram ${method} failed: ${response.status}`);
-  }
-  return response;
-}
-
-function sendMessage(
-  chatId: number,
-  text: string,
-  replyMarkup?: Record<string, unknown>,
-) {
-  return telegramApi("sendMessage", {
-    chat_id: chatId,
-    text,
-    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-  });
-}
 
 const HELP_TEXT = [
   "Pocket Ledger bot — record money as it happens:",
@@ -102,6 +82,7 @@ const HELP_TEXT = [
   "save 5000           move cash to savings",
   "transfer 5000 from bank to savings",
   "/balance            account balances",
+  "/today              starting balance + today so far",
   "/id                 your numeric Telegram ID",
   "/unlink             disconnect this Telegram account",
   "",
@@ -197,7 +178,7 @@ async function handleLink(chatId: number, telegramId: number, code: string) {
     data.used ||
     (data.expiresAt as Timestamp).toMillis() < Date.now()
   ) {
-    await sendMessage(
+    await sendTelegramMessage(
       chatId,
       "That link code is invalid or expired. Generate a fresh one in the Pocket Ledger dashboard (Telegram bot section) and send /link CODE again.",
     );
@@ -212,7 +193,7 @@ async function handleLink(chatId: number, telegramId: number, code: string) {
   batch.update(codeRef, { used: true });
   await batch.commit();
 
-  await sendMessage(
+  await sendTelegramMessage(
     chatId,
     `Linked. Send me entries like "bike 100" and I'll record them after you confirm.\n\n${HELP_TEXT}`,
   );
@@ -231,7 +212,7 @@ async function handleEntry(
   ]);
 
   if (accounts.length === 0) {
-    await sendMessage(
+    await sendTelegramMessage(
       chatId,
       "You have no accounts yet. Open the dashboard once so your Cash, Bank and Savings accounts are created, then try again.",
     );
@@ -256,7 +237,7 @@ async function handleEntry(
     (entry.kind !== "expense" && !toAccount) ||
     (entry.kind === "transfer" && fromAccount?.id === toAccount?.id)
   ) {
-    await sendMessage(
+    await sendTelegramMessage(
       chatId,
       `I couldn't match those accounts. Your accounts: ${accounts.map((a) => a.name).join(", ")}. Try "transfer 5000 from ${accounts[0].name} to ${accounts[accounts.length - 1].name}".`,
     );
@@ -316,7 +297,7 @@ async function handleEntry(
     buttons.push([{ text: "✖️ Cancel", callback_data: "cancel" }]);
   }
 
-  await sendMessage(
+  await sendTelegramMessage(
     chatId,
     entry.kind === "transfer"
       ? `${summaryLine}\nConfirm?`
@@ -335,7 +316,7 @@ async function confirmPending(
   const snapshot = await pendingRef.get();
   const pending = snapshot.data();
   if (!snapshot.exists || !pending) {
-    await sendMessage(chatId, "Nothing waiting to confirm. Send an entry like \"bike 100\".");
+    await sendTelegramMessage(chatId, "Nothing waiting to confirm. Send an entry like \"bike 100\".");
     return;
   }
 
@@ -366,29 +347,16 @@ async function confirmPending(
     source: "telegram",
   });
 
-  const accountRef = (accountId: string) =>
-    db.collection("users").doc(uid).collection("accounts").doc(accountId);
-  if (kind === "expense" && pending.fromAccountId) {
-    batch.update(accountRef(pending.fromAccountId), {
-      balanceMinor: FieldValue.increment(-amountMinor),
-    });
-  }
-  if (kind === "income" && pending.toAccountId) {
-    batch.update(accountRef(pending.toAccountId), {
-      balanceMinor: FieldValue.increment(amountMinor),
-    });
-  }
-  if (kind === "transfer") {
-    if (pending.fromAccountId) {
-      batch.update(accountRef(pending.fromAccountId), {
-        balanceMinor: FieldValue.increment(-amountMinor),
-      });
-    }
-    if (pending.toAccountId) {
-      batch.update(accountRef(pending.toAccountId), {
-        balanceMinor: FieldValue.increment(amountMinor),
-      });
-    }
+  for (const delta of accountBalanceDeltas({
+    kind: kind as TransactionKind,
+    amountMinor,
+    fromAccountId: pending.fromAccountId ?? null,
+    toAccountId: pending.toAccountId ?? null,
+  })) {
+    batch.update(
+      db.collection("users").doc(uid).collection("accounts").doc(delta.accountId),
+      { balanceMinor: FieldValue.increment(delta.deltaMinor) },
+    );
   }
 
   const month = monthKey(occurredAt);
@@ -412,7 +380,7 @@ async function confirmPending(
   batch.delete(pendingRef);
   await batch.commit();
 
-  await sendMessage(
+  await sendTelegramMessage(
     chatId,
     `Saved: ${pending.description} — ${formatMoney(amountMinor)} (${kind}).`,
   );
@@ -461,7 +429,7 @@ export async function POST(request: Request) {
           .collection("telegramPending")
           .doc(String(callback.from.id))
           .delete();
-        await sendMessage(chatId, "Cancelled. Nothing was saved.");
+        await sendTelegramMessage(chatId, "Cancelled. Nothing was saved.");
       } else if (data === "confirm") {
         await confirmPending(chatId, callback.from.id, null);
       } else if (data.startsWith("cat:")) {
@@ -482,7 +450,7 @@ export async function POST(request: Request) {
     // own numeric ID, so the owner can set TELEGRAM_ALLOWED_TELEGRAM_ID.
     // (With the allowlist set, non-owners never reach this — see gate above.)
     if (command.type === "id") {
-      await sendMessage(
+      await sendTelegramMessage(
         chatId,
         `Your numeric Telegram ID is ${telegramId}.\n\nTo make this bot private to you, set TELEGRAM_ALLOWED_TELEGRAM_ID=${telegramId} in your host's environment variables and redeploy. After that, the bot ignores everyone else completely.`,
       );
@@ -495,7 +463,7 @@ export async function POST(request: Request) {
         db.collection("telegramUsers").doc(String(telegramId)).delete(),
         db.collection("telegramPending").doc(String(telegramId)).delete(),
       ]);
-      await sendMessage(
+      await sendTelegramMessage(
         chatId,
         "Unlinked. This Telegram account is no longer connected to Pocket Ledger, and any entry waiting for confirmation was discarded. Your ledger data is untouched. Send /link CODE from the dashboard to reconnect.",
       );
@@ -514,7 +482,7 @@ export async function POST(request: Request) {
     const uid = linkSnapshot.data()?.uid as string | undefined;
 
     if (!uid) {
-      await sendMessage(
+      await sendTelegramMessage(
         chatId,
         "This Telegram account is not linked yet. Open Pocket Ledger, sign in with Google, generate a link code in the Telegram bot section, then send me /link CODE.",
       );
@@ -524,21 +492,26 @@ export async function POST(request: Request) {
     switch (command.type) {
       case "start":
       case "help":
-        await sendMessage(chatId, HELP_TEXT);
+        await sendTelegramMessage(chatId, HELP_TEXT);
         break;
       case "balance": {
         const accounts = await loadAccounts(uid);
         const lines = accounts.map(
           (a) => `${a.name}: ${formatMoney(a.balanceMinor ?? 0)}`,
         );
-        await sendMessage(chatId, lines.join("\n") || "No accounts yet.");
+        await sendTelegramMessage(chatId, lines.join("\n") || "No accounts yet.");
+        break;
+      }
+      case "today": {
+        const { today } = await loadDaySummaries(uid);
+        await sendTelegramMessage(chatId, formatTodayMessage(today));
         break;
       }
       case "entry":
         await handleEntry(chatId, telegramId, uid, command.entry);
         break;
       default:
-        await sendMessage(
+        await sendTelegramMessage(
           chatId,
           `I didn't understand that.\n\n${HELP_TEXT}`,
         );

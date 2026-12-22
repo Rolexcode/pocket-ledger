@@ -25,6 +25,7 @@ import {
   Send,
   ShoppingBag,
   Smartphone,
+  Sunrise,
   Tag,
   Trash2,
   UtensilsCrossed,
@@ -46,6 +47,7 @@ import {
   getMonthlySummary,
   listAllTransactions,
   listMonthlySummaries,
+  listTransactionsInRange,
   listTransactionsPage,
   removeTransaction,
   updateTransaction,
@@ -53,6 +55,7 @@ import {
 import { transactionsToCsv } from "@/lib/csv";
 import { formatMoney, minorToInput, parseAmountToMinor } from "@/lib/money";
 import { currentMonthKey, previousMonthKey, type Period } from "@/lib/summary";
+import { lagosDateKey, lagosDayRange, summariseDay } from "@/lib/day";
 import type {
   LedgerAccount,
   LedgerCategory,
@@ -104,22 +107,23 @@ function accountIcon(kind: LedgerAccount["kind"]) {
   return Wallet;
 }
 
-/* Day grouping ------------------------------------------------------------ */
+/* Day grouping (Africa/Lagos calendar days) -------------------------------- */
 function dayKey(date: Date) {
-  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+  return lagosDateKey(date);
 }
 
 function dayLabel(date: Date) {
-  const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(today.getDate() - 1);
-  if (dayKey(date) === dayKey(today)) return "Today";
-  if (dayKey(date) === dayKey(yesterday)) return "Yesterday";
+  const now = new Date();
+  if (dayKey(date) === lagosDayRange(now, 0).dateKey) return "Today";
+  if (dayKey(date) === lagosDayRange(now, -1).dateKey) return "Yesterday";
   return date.toLocaleDateString("en-NG", {
+    timeZone: "Africa/Lagos",
     weekday: "short",
     day: "numeric",
     month: "short",
-    ...(date.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}),
+    ...(lagosDateKey(date).slice(0, 4) !== lagosDateKey(now).slice(0, 4)
+      ? { year: "numeric" }
+      : {}),
   });
 }
 
@@ -156,6 +160,10 @@ export default function Home() {
   const { user, loading, configured } = useAuth();
 
   const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
+  const [todayTransactions, setTodayTransactions] = useState<
+    TransactionRecord[]
+  >([]);
+  const [now, setNow] = useState(() => new Date());
   const [cursor, setCursor] = useState<DocumentSnapshot | null>(null);
   const [accounts, setAccounts] = useState<LedgerAccount[]>([]);
   const [categories, setCategories] = useState<LedgerCategory[]>([]);
@@ -203,14 +211,17 @@ export default function Home() {
     setError(null);
     try {
       await ensureDefaults(user.uid);
-      const [accountList, categoryList, page] = await Promise.all([
+      const todayRange = lagosDayRange(new Date(), 0);
+      const [accountList, categoryList, page, todayList] = await Promise.all([
         listAccounts(user.uid),
         listCategories(user.uid),
         listTransactionsPage(user.uid, null, PAGE_SIZE),
+        listTransactionsInRange(user.uid, todayRange.start, todayRange.end),
       ]);
       setAccounts(accountList);
       setCategories(categoryList);
       setTransactions(page.transactions);
+      setTodayTransactions(todayList);
       setCursor(page.cursor);
       await loadSummary(user.uid, period);
     } catch (err) {
@@ -226,6 +237,20 @@ export default function Home() {
     if (user) void reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, period]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const lagosTodayKey = lagosDateKey(now);
+  useEffect(() => {
+    // Crossing Lagos midnight with the dashboard open: refetch so the
+    // Today card rolls to the new day's starting balance.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (user) void reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lagosTodayKey]);
 
   const activeAccounts = accounts.filter((a) => !a.archived);
   const activeCategories = categories.filter((c) => !c.archived);
@@ -243,6 +268,13 @@ export default function Home() {
     .filter((a) => a.kind === "savings")
     .reduce((sum, a) => sum + a.balanceMinor, 0);
   const available = totalBalance - savedBalance;
+
+  const todaySummary = useMemo(
+    () => summariseDay(activeAccounts, todayTransactions, now, 0),
+    // activeAccounts is derived each render; key on its contents via accounts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [accounts, todayTransactions, lagosTodayKey],
+  );
 
   const visibleTransactions = transactions.filter(
     (tx) =>
@@ -504,7 +536,13 @@ export default function Home() {
   const spentShare =
     income > 0 ? Math.min(100, Math.round((expense / income) * 100)) : null;
   const firstName = (user.displayName || user.email || "").split(/[\s@]/)[0];
-  const hour = new Date().getHours();
+  const hour = Number(
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Africa/Lagos",
+      hour: "2-digit",
+      hour12: false,
+    }).format(now),
+  );
   const greeting =
     hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
 
@@ -539,7 +577,8 @@ export default function Home() {
       <main className="mx-auto max-w-5xl px-4 pb-28 pt-6 sm:px-6 sm:pb-16 sm:pt-8">
         <div className="animate-rise">
           <p className="text-sm font-medium text-[var(--muted)]">
-            {new Date().toLocaleDateString("en-NG", {
+            {now.toLocaleDateString("en-NG", {
+              timeZone: "Africa/Lagos",
               weekday: "long",
               day: "numeric",
               month: "long",
@@ -671,6 +710,94 @@ export default function Home() {
                 You&apos;ve spent {spentShare}% of what came in {periodLabel}.
               </p>
             </div>
+          )}
+        </section>
+
+        {/* Today: new-day starting balance (balances roll over, bank-style) */}
+        <section
+          aria-label="Today"
+          className="animate-rise mt-5 rounded-[var(--radius-card)] border border-[var(--line)] bg-[var(--surface)] p-5 shadow-[var(--shadow-card)] sm:p-6"
+          style={{ animationDelay: "90ms" }}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="flex items-center gap-2 text-lg font-bold tracking-tight">
+                <span className="grid h-8 w-8 place-items-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-ink)]">
+                  <Sunrise size={16} />
+                </span>
+                Today
+              </h2>
+              <p className="mt-1 text-[13px] text-[var(--muted)]">
+                {todaySummary.entryCount === 0
+                  ? "New day — your balance rolled over from yesterday. Nothing logged yet today."
+                  : `${todaySummary.entryCount} ${todaySummary.entryCount === 1 ? "entry" : "entries"} so far today.`}
+              </p>
+            </div>
+            <div className="text-right">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--muted)]">
+                Starting today
+              </p>
+              <p className="mt-0.5 text-2xl font-bold tabular-nums tracking-tight">
+                {formatMoney(todaySummary.openingAvailableMinor)}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-3 gap-3">
+            <div className="rounded-2xl bg-[var(--surface-2)] p-3 sm:p-4">
+              <p className="flex items-center gap-1.5 text-xs font-semibold text-[var(--muted)]">
+                <ArrowDownLeft size={14} /> Came in
+              </p>
+              <p className="mt-1.5 whitespace-nowrap text-[13px] font-bold tabular-nums min-[420px]:text-base">
+                {formatMoney(todaySummary.incomeTodayMinor)}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[var(--surface-2)] p-3 sm:p-4">
+              <p className="flex items-center gap-1.5 text-xs font-semibold text-[var(--muted)]">
+                <ArrowUpRight size={14} /> Spent
+              </p>
+              <p className="mt-1.5 whitespace-nowrap text-[13px] font-bold tabular-nums min-[420px]:text-base">
+                {formatMoney(todaySummary.expenseTodayMinor)}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[var(--surface-2)] p-3 sm:p-4">
+              <p className="flex items-center gap-1.5 text-xs font-semibold text-[var(--muted)]">
+                <Wallet size={14} /> Available now
+              </p>
+              <p className="mt-1.5 whitespace-nowrap text-[13px] font-bold tabular-nums min-[420px]:text-base">
+                {formatMoney(todaySummary.availableNowMinor)}
+              </p>
+            </div>
+          </div>
+
+          {todaySummary.setAsideTodayMinor !== 0 && (
+            <p className="mt-3 text-[13px] font-medium text-[var(--muted)]">
+              {todaySummary.setAsideTodayMinor > 0
+                ? `${formatMoney(todaySummary.setAsideTodayMinor)} set aside into savings today.`
+                : `${formatMoney(-todaySummary.setAsideTodayMinor)} brought back from savings today.`}
+            </p>
+          )}
+
+          {todaySummary.accounts.length > 0 && (
+            <ul className="mt-4 divide-y divide-[var(--line)] border-t border-[var(--line)]">
+              {todaySummary.accounts.map((account) => (
+                <li
+                  key={account.accountId}
+                  className="flex items-center justify-between gap-3 py-2.5 text-sm"
+                >
+                  <span className="font-medium text-[var(--ink-2)]">
+                    {account.name}
+                  </span>
+                  <span className="tabular-nums text-[var(--muted)]">
+                    {formatMoney(account.openingMinor)}
+                    <span aria-hidden="true"> → </span>
+                    <span className="font-bold text-[var(--ink)]">
+                      {formatMoney(account.currentMinor)}
+                    </span>
+                  </span>
+                </li>
+              ))}
+            </ul>
           )}
         </section>
 

@@ -73,6 +73,10 @@ describe("parseTelegramMessage commands", () => {
     expect(parseTelegramMessage("/start")).toEqual({ type: "start" });
     expect(parseTelegramMessage("/help")).toEqual({ type: "help" });
     expect(parseTelegramMessage("/balance")).toEqual({ type: "balance" });
+    expect(parseTelegramMessage("/today")).toEqual({ type: "today" });
+    expect(parseTelegramMessage("/today@pocket_ledgerbot")).toEqual({
+      type: "today",
+    });
     expect(parseTelegramMessage("/link ABC123")).toEqual({
       type: "link",
       code: "ABC123",
