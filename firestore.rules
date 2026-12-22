@@ -6,12 +6,35 @@ service cloud.firestore {
       return request.auth != null && request.auth.uid == userId;
     }
 
+    // Each user's ledger is fully isolated under their Firebase Auth uid.
+    // Covers transactions, categories, accounts and monthlySummaries.
     match /users/{userId} {
       allow read, create, update, delete: if signedInAs(userId);
 
       match /{document=**} {
         allow read, write: if signedInAs(userId);
       }
+    }
+
+    // One-time Telegram link codes. A signed-in user may create a code for
+    // themselves only. Nobody can read codes from the client; the Telegram
+    // webhook (Firebase Admin, server-side) validates and consumes them.
+    match /telegramLinkCodes/{code} {
+      allow create: if request.auth != null
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.code == code
+        && request.resource.data.used == false;
+      allow read, update, delete: if false;
+    }
+
+    // Server-only collections (Admin SDK bypasses rules):
+    // - telegramUsers/{telegramId}   Telegram id -> uid mapping
+    // - telegramPending/{telegramId} entry awaiting category confirmation
+    match /telegramUsers/{document=**} {
+      allow read, write: if false;
+    }
+    match /telegramPending/{document=**} {
+      allow read, write: if false;
     }
   }
 }
