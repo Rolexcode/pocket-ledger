@@ -853,7 +853,11 @@ export default function Home() {
             Generate a one-time code, then send{" "}
             <code className="rounded bg-[#f4f5f3] px-1.5 py-0.5">/link CODE</code>{" "}
             to your Pocket Ledger bot. After that, messages like
-            &ldquo;bike 100&rdquo; land here after you tap confirm.
+            &ldquo;bike 100&rdquo; land here after you tap confirm. Linking
+            only stores your numeric Telegram ID against this account — no
+            session, password or phone number — and the bot can only see
+            messages sent directly to it. Send it <code className="rounded bg-[#f4f5f3] px-1.5 py-0.5">/unlink</code> any
+            time to disconnect.
           </p>
           {linkCode ? (
             <p className="mt-4 rounded-xl bg-[#e8f3ed] p-4 text-center text-lg font-semibold tracking-widest">

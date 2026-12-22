@@ -13,6 +13,8 @@ export type ParsedTelegramEntry = {
 export type TelegramCommand =
   | { type: "start" }
   | { type: "help" }
+  | { type: "id" }
+  | { type: "unlink" }
   | { type: "link"; code: string }
   | { type: "balance" }
   | { type: "entry"; entry: ParsedTelegramEntry }
@@ -38,9 +40,13 @@ export function parseTelegramMessage(raw: string): TelegramCommand {
 
   const lower = text.toLowerCase();
 
-  if (lower === "/start" || lower.startsWith("/start ")) return { type: "start" };
-  if (lower === "/help") return { type: "help" };
-  if (lower === "/balance") return { type: "balance" };
+  // Commands may arrive as "/id" or "/id@your_bot" (group-style suffix).
+  const commandWord = lower.split(/\s+/)[0].replace(/@.*$/, "");
+  if (commandWord === "/start") return { type: "start" };
+  if (commandWord === "/help") return { type: "help" };
+  if (commandWord === "/balance") return { type: "balance" };
+  if (commandWord === "/id" || commandWord === "/whoami") return { type: "id" };
+  if (commandWord === "/unlink") return { type: "unlink" };
 
   const linkMatch = text.match(/^\/link\s+([A-Za-z0-9-]{4,32})$/i);
   if (linkMatch) return { type: "link", code: linkMatch[1].toUpperCase() };

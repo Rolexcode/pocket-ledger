@@ -1,6 +1,10 @@
 import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import { getAdminDb } from "@/lib/server/firebase-admin";
 import { parseTelegramMessage, type ParsedTelegramEntry } from "@/lib/telegram-parse";
+import {
+  isTelegramSenderAllowed,
+  parseAllowedTelegramId,
+} from "@/lib/telegram-access";
 import { formatMoney } from "@/lib/money";
 import { monthKey } from "@/lib/summary";
 
@@ -18,6 +22,15 @@ import { monthKey } from "@/lib/summary";
  *
  * Security: Telegram sends the secret_token configured in setWebhook as the
  * x-telegram-bot-api-secret-token header; we reject anything else.
+ *
+ * Private single-user mode: when TELEGRAM_ALLOWED_TELEGRAM_ID is set, every
+ * update from any other Telegram user is silently ignored (200, no reply,
+ * no database access) — messages, link attempts and button callbacks alike.
+ * While it is unset, /id replies to a sender with their own numeric ID so
+ * the owner can set the allowlist; after that, /id from others is ignored
+ * too. Linking stores only telegramId -> uid (+ linkedAt): no Telegram
+ * session, password or phone number is ever collected, and the bot can only
+ * see messages sent directly to it.
  */
 
 export const runtime = "nodejs";
@@ -89,6 +102,8 @@ const HELP_TEXT = [
   "save 5000           move cash to savings",
   "transfer 5000 from bank to savings",
   "/balance            account balances",
+  "/id                 your numeric Telegram ID",
+  "/unlink             disconnect this Telegram account",
   "",
   "Amounts accept 2.5k and 1.2m. I always ask you to confirm the category before saving.",
 ].join("\n");
@@ -419,6 +434,20 @@ export async function POST(request: Request) {
     return new Response("Bad request", { status: 400 });
   }
 
+  // Private single-user gate: with an allowlist set, anyone else gets
+  // silence — no reply, no callback answer, no database access.
+  const allowedId = parseAllowedTelegramId(
+    process.env.TELEGRAM_ALLOWED_TELEGRAM_ID,
+  );
+  const senderId =
+    update.callback_query?.from.id ?? update.message?.from?.id;
+  if (
+    senderId === undefined ||
+    !isTelegramSenderAllowed(senderId, allowedId)
+  ) {
+    return Response.json({ ok: true });
+  }
+
   try {
     if (update.callback_query) {
       const callback = update.callback_query;
@@ -448,6 +477,30 @@ export async function POST(request: Request) {
     const chatId = message.chat.id;
     const telegramId = message.from.id;
     const command = parseTelegramMessage(message.text);
+
+    // /id needs no link and no database: it only tells the sender their
+    // own numeric ID, so the owner can set TELEGRAM_ALLOWED_TELEGRAM_ID.
+    // (With the allowlist set, non-owners never reach this — see gate above.)
+    if (command.type === "id") {
+      await sendMessage(
+        chatId,
+        `Your numeric Telegram ID is ${telegramId}.\n\nTo make this bot private to you, set TELEGRAM_ALLOWED_TELEGRAM_ID=${telegramId} in your host's environment variables and redeploy. After that, the bot ignores everyone else completely.`,
+      );
+      return Response.json({ ok: true });
+    }
+
+    if (command.type === "unlink") {
+      const db = getAdminDb();
+      await Promise.all([
+        db.collection("telegramUsers").doc(String(telegramId)).delete(),
+        db.collection("telegramPending").doc(String(telegramId)).delete(),
+      ]);
+      await sendMessage(
+        chatId,
+        "Unlinked. This Telegram account is no longer connected to Pocket Ledger, and any entry waiting for confirmation was discarded. Your ledger data is untouched. Send /link CODE from the dashboard to reconnect.",
+      );
+      return Response.json({ ok: true });
+    }
 
     if (command.type === "link") {
       await handleLink(chatId, telegramId, command.code);

@@ -11,6 +11,16 @@ A simple personal ledger for tracking everyday money with as little friction as 
 - Income, expenses and transfers/savings are separate kinds. A transfer is never counted as income or expense.
 - Amounts are integer minor units (kobo) — no floating-point money.
 
+## Telegram privacy (what linking actually does)
+
+Linking Telegram does **not** connect your personal Telegram account to anything. There is no Telegram session, password, phone number or contact access involved — a bot cannot get those. Precisely:
+
+- **What is stored:** one Firestore document, `telegramUsers/{your numeric Telegram ID}`, containing your Pocket Ledger user ID (`uid`) and a `linkedAt` timestamp. That is the entire link. The dashboard link code that creates it is single-use and expires in 15 minutes.
+- **What the bot can see:** only messages you send directly to the bot, plus your numeric Telegram ID and first name that Telegram attaches to those messages. It cannot see your other chats, groups, contacts, phone number, or anything else on your account. Bots only ever receive messages addressed to them.
+- **Private single-user mode:** set `TELEGRAM_ALLOWED_TELEGRAM_ID` to your numeric ID (send the bot `/id` to learn it) and the bot silently ignores every other Telegram user — no replies, no writes, not even `/id`. Set it immediately after getting your ID. Until then, `/id` answers anyone with *their own* ID (it reveals nothing about you), and recording entries still requires a link code from your signed-in dashboard.
+- **How to unlink:** send `/unlink` to the bot. It deletes the `telegramUsers` mapping and any entry waiting for confirmation. Your ledger data is untouched, and you can reconnect any time with a fresh dashboard link code.
+- **The honest caveat:** messages to a bot are **not end-to-end encrypted** — Telegram's servers see them, like any bot chat. So the amounts and descriptions you type (`bike 100`) pass through Telegram before reaching your server. They are not posted anywhere public, and nobody else can read your bot chat, but if an expense description itself is sensitive, keep it vague (`personal 5000`) or enter it on the dashboard instead.
+
 ## Free-tier design (why storage/quota will not bite)
 
 Firestore Spark (free) gives 1 GiB stored, 50k reads/day, 20k writes/day.
@@ -81,6 +91,7 @@ Option B — CLI: `npm i -g firebase-tools`, `firebase login`, `firebase use <yo
 2. Give it a display name (e.g. `Pocket Ledger`) and a unique username ending in `bot` (e.g. `olaleye_pocket_ledger_bot`).
 3. BotFather replies with the **bot token**. That goes into host env var `TELEGRAM_BOT_TOKEN`. Secret — env only.
 4. Invent a long random string for `TELEGRAM_WEBHOOK_SECRET` (e.g. from a password generator). You will use the same value in step 9.
+5. `TELEGRAM_ALLOWED_TELEGRAM_ID` (private single-user mode) needs your numeric Telegram ID, which you get from the bot itself in step 10 — deploy first without it, then set it and redeploy. See "Telegram privacy" above.
 
 ### 8. Deploy (pick one host) and set environment variables
 
@@ -96,12 +107,13 @@ NEXT_PUBLIC_FIREBASE_APP_ID
 FIREBASE_SERVICE_ACCOUNT_JSON
 TELEGRAM_BOT_TOKEN
 TELEGRAM_WEBHOOK_SECRET
+TELEGRAM_ALLOWED_TELEGRAM_ID   (set in step 10, after /id)
 ```
 
 **Vercel (recommended):**
 
 1. <https://vercel.com> → sign in with GitHub → **Add New → Project** → import `Rolexcode/pocket-ledger`.
-2. Framework preset: Next.js (auto-detected). Before deploying, open **Environment Variables** and add all nine variables above.
+2. Framework preset: Next.js (auto-detected). Before deploying, open **Environment Variables** and add the variables above (all except TELEGRAM_ALLOWED_TELEGRAM_ID, which comes in step 10).
 3. **Deploy**. Note your domain, e.g. `https://pocket-ledger.vercel.app`.
 4. Add that domain in Firebase Authorized domains (step 2.4).
 
@@ -109,7 +121,7 @@ TELEGRAM_WEBHOOK_SECRET
 
 1. <https://render.com> → **New → Web Service** → connect the GitHub repo.
 2. Runtime: Node. Build command: `npm install && npm run build`. Start command: `npm start`. Instance type: Free.
-3. **Environment** tab → add all nine variables → **Create Web Service**. Note the `https://….onrender.com` URL and add it to Firebase Authorized domains.
+3. **Environment** tab → add the variables above (except TELEGRAM_ALLOWED_TELEGRAM_ID for now) → **Create Web Service**. Note the `https://….onrender.com` URL and add it to Firebase Authorized domains.
 4. Note: Render free services sleep when idle, so the first Telegram message after a quiet period can take ~30–60s to wake. Vercel does not have this issue for this app.
 
 ### 9. Point Telegram at the webhook
@@ -127,8 +139,9 @@ Expect `{"ok":true,"result":true,...}`. To check later: `curl "https://api.teleg
 ### 10. First use
 
 1. Open your deployed site → **Continue with Google**. Your Cash, Bank and Savings accounts and starter categories are created automatically (labels only — no fake transactions).
-2. Add a transaction on the dashboard, or link Telegram: dashboard → **Telegram bot → Generate link code**, then send `/link CODE` to your bot.
-3. Send the bot `bike 100`, tap the suggested category, and watch it appear on the dashboard.
+2. **Lock the bot to you first:** send `/id` to your bot. It replies with your numeric Telegram ID. Set `TELEGRAM_ALLOWED_TELEGRAM_ID` to that number in your host's environment settings and redeploy (Vercel: Deployments → ⋯ → Redeploy; Render: Manual Deploy). From then on the bot ignores everyone else completely.
+3. Link Telegram: dashboard → **Telegram bot → Generate link code**, then send `/link CODE` to your bot.
+4. Send the bot `bike 100`, tap the suggested category, and watch it appear on the dashboard. Send `/unlink` any time to disconnect Telegram.
 
 ---
 
@@ -158,7 +171,7 @@ users/{uid}/accounts/{id}            name, kind, openingBalanceMinor, balanceMin
 users/{uid}/categories/{id}          name, kind, position, archived
 users/{uid}/monthlySummaries/{yyyy-MM}  incomeMinor, expenseMinor, savedNetMinor, transactionCount
 telegramLinkCodes/{code}             uid, expiresAt, used   (client create-only; server consumes)
-telegramUsers/{telegramId}           uid                    (server-only)
+telegramUsers/{telegramId}           uid, linkedAt          (server-only; /unlink deletes it)
 telegramPending/{telegramId}         entry awaiting confirm (server-only)
 ```
 
