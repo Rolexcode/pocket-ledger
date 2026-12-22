@@ -9,6 +9,11 @@ import { formatMoney } from "@/lib/money";
 import { monthKey } from "@/lib/summary";
 import { formatTodayMessage } from "@/lib/day";
 import { accountBalanceDeltas } from "@/lib/balance";
+import { chunkIds } from "@/lib/reset";
+import {
+  categoriesForEntryKind,
+  missingDefaultCategories,
+} from "@/lib/category-defaults";
 import type { TransactionKind } from "@/lib/types";
 import { loadDaySummaries } from "@/lib/server/day-ledger";
 import { sendTelegramMessage, telegramApi } from "@/lib/server/telegram";
@@ -73,20 +78,22 @@ type CategoryDoc = {
 
 
 const HELP_TEXT = [
-  "Pocket Ledger bot — record money as it happens:",
+  "Pocket Ledger bot — money out, money in, money saved:",
   "",
-  "bike 100            expense",
-  "pure water 200      expense",
-  "+ freelance 35000   income",
-  "income salary 250k  income",
-  "save 5000           move cash to savings",
-  "transfer 5000 from bank to savings",
-  "/balance            account balances",
-  "/today              starting balance + today so far",
-  "/id                 your numeric Telegram ID",
-  "/unlink             disconnect this Telegram account",
+  "Expense:  bike 100",
+  "          20 naira for chewing gum",
+  "          spent 20 on chewing gum",
+  "Income:   + freelance 35000",
+  "          received 5000 from Tunde",
+  "Save:     save 5000",
+  "          save 5000 from bank",
   "",
-  "Amounts accept 2.5k and 1.2m. I always ask you to confirm the category before saving.",
+  "/balance   account balances",
+  "/today     starting balance + today so far",
+  "/clearall  delete all entries, balances to zero (asks first)",
+  "/help      this message",
+  "",
+  "Amounts accept 2.5k and 1.2m. I always ask you to confirm before saving — nothing is recorded until you tap.",
 ].join("\n");
 
 async function loadAccounts(uid: string): Promise<AccountDoc[]> {
@@ -101,14 +108,44 @@ async function loadAccounts(uid: string): Promise<AccountDoc[]> {
 }
 
 async function loadCategories(uid: string): Promise<CategoryDoc[]> {
-  const snapshot = await getAdminDb()
-    .collection("users")
-    .doc(uid)
-    .collection("categories")
-    .get();
-  return snapshot.docs
-    .map((doc) => ({ id: doc.id, ...(doc.data() as Omit<CategoryDoc, "id">) }))
-    .filter((category) => !category.archived);
+  const db = getAdminDb();
+  const collection = db.collection("users").doc(uid).collection("categories");
+  const snapshot = await collection.get();
+  const all = snapshot.docs.map((doc) => ({
+    id: doc.id,
+    ...(doc.data() as Omit<CategoryDoc, "id">),
+  }));
+
+  // Non-destructive backfill: a user with no active income categories
+  // gets the income starters seeded here, so income entries always have
+  // real category buttons. Archived names are never resurrected.
+  const missing = missingDefaultCategories(
+    all.map((c) => ({
+      name: c.name,
+      kind: c.kind as "expense" | "income",
+      archived: Boolean(c.archived),
+    })),
+  );
+  if (missing.length > 0) {
+    const batch = db.batch();
+    const created: CategoryDoc[] = [];
+    let position = all.length + 1;
+    for (const category of missing) {
+      const ref = collection.doc();
+      batch.set(ref, {
+        name: category.name,
+        kind: category.kind,
+        color: "#6B8F79",
+        icon: "circle",
+        position: position++,
+        archived: false,
+      });
+      created.push({ id: ref.id, name: category.name, kind: category.kind });
+    }
+    await batch.commit();
+    all.push(...created);
+  }
+  return all.filter((category) => !category.archived);
 }
 
 function resolveAccount(
@@ -138,7 +175,19 @@ async function suggestCategory(
   entry: ParsedTelegramEntry,
   categories: CategoryDoc[],
 ): Promise<CategoryDoc | null> {
-  const relevant = categories.filter((c) => c.kind === entry.kind);
+  // Suggestion memory is per-kind: an expense category is never
+  // suggested for income, and vice versa.
+  const relevant =
+    entry.kind === "transfer"
+      ? []
+      : categoriesForEntryKind(
+          categories.map((c) => ({
+            ...c,
+            kind: c.kind as "expense" | "income",
+            archived: Boolean(c.archived),
+          })),
+          entry.kind,
+        );
   if (relevant.length === 0) return null;
 
   // Bounded read: only the 50 most recent transactions, only on bot entry.
@@ -239,7 +288,7 @@ async function handleEntry(
   ) {
     await sendTelegramMessage(
       chatId,
-      `I couldn't match those accounts. Your accounts: ${accounts.map((a) => a.name).join(", ")}. Try "transfer 5000 from ${accounts[0].name} to ${accounts[accounts.length - 1].name}".`,
+      `I couldn't match those accounts. Your accounts: ${accounts.map((a) => a.name).join(", ")}. Try "save 5000 from ${accounts[0].name}".`,
     );
     return;
   }
@@ -263,15 +312,21 @@ async function handleEntry(
     createdAt: FieldValue.serverTimestamp(),
   });
 
+  const isSave = entry.kind === "transfer" && toAccount?.kind === "savings";
   const summaryLine =
     entry.kind === "transfer"
-      ? `${formatMoney(entry.amountMinor)} from ${fromAccount?.name} to ${toAccount?.name}`
-      : `${entry.description} — ${formatMoney(entry.amountMinor)} (${entry.kind})`;
+      ? isSave
+        ? `Save ${formatMoney(entry.amountMinor)} from ${fromAccount?.name} into ${toAccount?.name}`
+        : `Move ${formatMoney(entry.amountMinor)} from ${fromAccount?.name} to ${toAccount?.name}`
+      : `${entry.kind === "income" ? "Income" : "Expense"} — ${formatMoney(entry.amountMinor)} · ${entry.description}`;
 
   const buttons: Array<Array<{ text: string; callback_data: string }>> = [];
   if (entry.kind === "transfer") {
     buttons.push([
-      { text: "✅ Confirm transfer", callback_data: "confirm" },
+      {
+        text: isSave ? "✅ Confirm save" : "✅ Confirm move",
+        callback_data: "confirm",
+      },
       { text: "✖️ Cancel", callback_data: "cancel" },
     ]);
   } else {
@@ -284,7 +339,12 @@ async function handleEntry(
       ]);
     }
     const others = categories
-      .filter((c) => c.kind === entry.kind && c.id !== suggested?.id)
+      .filter(
+        (c) =>
+          entry.kind !== "transfer" &&
+          c.kind === entry.kind &&
+          c.id !== suggested?.id,
+      )
       .slice(0, 6);
     for (let i = 0; i < others.length; i += 2) {
       buttons.push(
@@ -301,7 +361,7 @@ async function handleEntry(
     chatId,
     entry.kind === "transfer"
       ? `${summaryLine}\nConfirm?`
-      : `${summaryLine}\nCategory? Tap to save.`,
+      : `${summaryLine}\nCategory? Tap to save as ${entry.kind}.`,
     { inline_keyboard: buttons },
   );
 }
@@ -380,10 +440,49 @@ async function confirmPending(
   batch.delete(pendingRef);
   await batch.commit();
 
+  const kindLabel =
+    kind === "transfer"
+      ? pending.toIsSavings
+        ? "Save"
+        : "Moved"
+      : kind === "income"
+        ? "Income"
+        : "Expense";
   await sendTelegramMessage(
     chatId,
-    `Saved: ${pending.description} — ${formatMoney(amountMinor)} (${kind}).`,
+    `Saved: ${kindLabel} — ${formatMoney(amountMinor)} · ${pending.description}.`,
   );
+}
+
+/** Clear-all: entries + summaries deleted, balances zeroed, link kept. */
+async function resetLedgerServer(uid: string, telegramId: number) {
+  const db = getAdminDb();
+  let deleted = 0;
+  for (const sub of ["transactions", "monthlySummaries"] as const) {
+    for (;;) {
+      const snapshot = await db
+        .collection("users").doc(uid).collection(sub).limit(400).get();
+      if (snapshot.empty) break;
+      for (const chunk of chunkIds(snapshot.docs)) {
+        const batch = db.batch();
+        for (const document of chunk) batch.delete(document.ref);
+        await batch.commit();
+        if (sub === "transactions") deleted += chunk.length;
+      }
+      if (snapshot.docs.length < 400) break;
+    }
+  }
+  const accounts = await db
+    .collection("users").doc(uid).collection("accounts").get();
+  for (const chunk of chunkIds(accounts.docs)) {
+    const batch = db.batch();
+    for (const account of chunk) {
+      batch.update(account.ref, { balanceMinor: 0, openingBalanceMinor: 0 });
+    }
+    await batch.commit();
+  }
+  await db.collection("telegramPending").doc(String(telegramId)).delete();
+  return deleted;
 }
 
 export async function POST(request: Request) {
@@ -424,7 +523,26 @@ export async function POST(request: Request) {
       await telegramApi("answerCallbackQuery", {
         callback_query_id: callback.id,
       });
-      if (data === "cancel") {
+      if (data === "clearall-confirm" || data === "clearall-cancel") {
+        if (data === "clearall-cancel") {
+          await sendTelegramMessage(chatId, "Cancelled. Nothing was cleared.");
+        } else {
+          const linkSnapshot = await getAdminDb()
+            .collection("telegramUsers")
+            .doc(String(callback.from.id))
+            .get();
+          const uid = linkSnapshot.data()?.uid as string | undefined;
+          if (!uid) {
+            await sendTelegramMessage(chatId, "Not linked — nothing cleared.");
+          } else {
+            const deleted = await resetLedgerServer(uid, callback.from.id);
+            await sendTelegramMessage(
+              chatId,
+              `Cleared. ${deleted} ${deleted === 1 ? "entry" : "entries"} deleted, all balances are now ₦0. Accounts, categories and this link are kept. Start entering real values.`,
+            );
+          }
+        }
+      } else if (data === "cancel") {
         await getAdminDb()
           .collection("telegramPending")
           .doc(String(callback.from.id))
@@ -507,6 +625,20 @@ export async function POST(request: Request) {
         await sendTelegramMessage(chatId, formatTodayMessage(today));
         break;
       }
+      case "clearall":
+        await sendTelegramMessage(
+          chatId,
+          "Clear ALL entries and reset every balance to ₦0? Accounts, categories and this link stay. This cannot be undone.",
+          {
+            inline_keyboard: [
+              [
+                { text: "🗑 Yes, clear all", callback_data: "clearall-confirm" },
+                { text: "✖️ Keep my entries", callback_data: "clearall-cancel" },
+              ],
+            ],
+          },
+        );
+        break;
       case "entry":
         await handleEntry(chatId, telegramId, uid, command.entry);
         break;

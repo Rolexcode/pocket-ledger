@@ -30,7 +30,7 @@ describe("accountBalanceDeltas", () => {
     ).toEqual([{ accountId: "cash", deltaMinor: -10_000 }]);
   });
 
-  it("transfer to savings moves money, total unchanged", () => {
+  it("save (transfer to savings) moves money, total unchanged", () => {
     const deltas = accountBalanceDeltas({
       kind: "transfer",
       amountMinor: 500_000,
@@ -42,6 +42,49 @@ describe("accountBalanceDeltas", () => {
       { accountId: "savings", deltaMinor: 500_000 },
     ]);
     expect(deltas.reduce((sum, d) => sum + d.deltaMinor, 0)).toBe(0);
+  });
+
+  it("editing kind income -> expense reverses then reapplies correctly", () => {
+    // The fix path for a misclassified entry: it was saved as expense
+    // from Cash; editing it to Income into Bank must undo the Cash
+    // deduction and add to Bank, netting exactly one income.
+    const wrongExpense = {
+      kind: "expense" as const,
+      amountMinor: 200_000,
+      fromAccountId: "cash",
+      toAccountId: null,
+    };
+    const correctedIncome = {
+      kind: "income" as const,
+      amountMinor: 200_000,
+      fromAccountId: null,
+      toAccountId: "bank",
+    };
+    const net = new Map<string, number>();
+    for (const delta of [
+      ...accountBalanceDeltas(wrongExpense, 1), // as originally saved
+      ...accountBalanceDeltas(wrongExpense, -1), // edit reverses it
+      ...accountBalanceDeltas(correctedIncome, 1), // edit applies income
+    ]) {
+      net.set(delta.accountId, (net.get(delta.accountId) ?? 0) + delta.deltaMinor);
+    }
+    expect(net.get("cash")).toBe(0);
+    expect(net.get("bank")).toBe(200_000);
+
+    // And the reverse edit (income -> expense) nets to one expense.
+    const netBack = new Map<string, number>();
+    for (const delta of [
+      ...accountBalanceDeltas(correctedIncome, 1),
+      ...accountBalanceDeltas(correctedIncome, -1),
+      ...accountBalanceDeltas(wrongExpense, 1),
+    ]) {
+      netBack.set(
+        delta.accountId,
+        (netBack.get(delta.accountId) ?? 0) + delta.deltaMinor,
+      );
+    }
+    expect(netBack.get("bank")).toBe(0);
+    expect(netBack.get("cash")).toBe(-200_000);
   });
 
   it("reversing a movement (edit/delete) exactly undoes it", () => {
@@ -75,7 +118,7 @@ describe("validateTransaction account guarantee", () => {
       validateTransaction({ ...base, kind: "income", toAccountId: "bank" }),
     ).not.toThrow();
   });
-  it("transfer must name both accounts, different", () => {
+  it("save/move must name both accounts, different", () => {
     expect(() =>
       validateTransaction({
         ...base,

@@ -42,11 +42,12 @@ describe("parseTelegramMessage entries", () => {
     }
   });
 
-  it("parses save as a transfer to savings", () => {
+  it("parses save as set-aside into savings (stored as transfer kind)", () => {
     const result = parseTelegramMessage("save 5000");
     expect(result.type).toBe("entry");
     if (result.type === "entry") {
       expect(result.entry.kind).toBe("transfer");
+      expect(result.entry.description).toBe("Savings");
       expect(result.entry.fromAccountName).toBe("cash");
       expect(result.entry.toAccountName).toBe("savings");
       expect(result.entry.amountMinor).toBe(500_000);
@@ -57,13 +58,100 @@ describe("parseTelegramMessage entries", () => {
     }
   });
 
-  it("parses explicit transfers", () => {
+  it("still parses legacy transfer wording for backward compatibility", () => {
     const result = parseTelegramMessage("transfer 5000 from bank to savings");
     expect(result.type).toBe("entry");
     if (result.type === "entry") {
       expect(result.entry.kind).toBe("transfer");
       expect(result.entry.fromAccountName).toBe("bank");
       expect(result.entry.toAccountName).toBe("savings");
+      // Legacy wording into savings is presented as a Save, not a transfer.
+      expect(result.entry.description).toBe("Savings");
+    }
+  });
+});
+
+describe("parseTelegramMessage natural Nigerian phrasing", () => {
+  const cases: Array<[string, string, string, number]> = [
+    // [message, kind, description, amountMinor]
+    ["20 naira for chewing gum", "expense", "chewing gum", 2_000],
+    ["chewing gum 20", "expense", "chewing gum", 2_000],
+    ["chewing gum for 20 naira", "expense", "chewing gum", 2_000],
+    ["spent 20 on chewing gum", "expense", "chewing gum", 2_000],
+    ["bought chewing gum for 20", "expense", "chewing gum", 2_000],
+    ["₦20 chewing gum", "expense", "chewing gum", 2_000],
+    ["20 for chewing gum", "expense", "chewing gum", 2_000],
+    ["paid 500 for bike", "expense", "bike", 50_000],
+    ["bike 100 naira", "expense", "bike", 10_000],
+    ["received 5000 from Tunde", "income", "Tunde", 500_000],
+    ["Tunde sent me 5000", "income", "Tunde", 500_000],
+  ];
+  for (const [message, kind, description, amountMinor] of cases) {
+    it(`understands "${message}"`, () => {
+      const result = parseTelegramMessage(message);
+      expect(result.type).toBe("entry");
+      if (result.type === "entry") {
+        expect(result.entry.kind).toBe(kind);
+        expect(result.entry.description).toBe(description);
+        expect(result.entry.amountMinor).toBe(amountMinor);
+        expect(result.entry.fromAccountName).toBe(
+          kind === "expense" ? "cash" : null,
+        );
+        expect(result.entry.toAccountName).toBe(
+          kind === "income" ? "bank" : null,
+        );
+      }
+    });
+  }
+
+  it("direction phrases classify income vs expense correctly", () => {
+    const incomeCases: Array<[string, string, number]> = [
+      ["Tunde sent me 2k", "Tunde", 200_000],
+      ["received 2k", "Income", 200_000],
+      ["got 2k from Tunde", "Tunde", 200_000],
+      ["credit alert 2k", "Credit alert", 200_000],
+      ["+2k", "Income", 200_000],
+    ];
+    for (const [message, description, amountMinor] of incomeCases) {
+      const result = parseTelegramMessage(message);
+      expect(result.type, message).toBe("entry");
+      if (result.type === "entry") {
+        expect(result.entry.kind, message).toBe("income");
+        expect(result.entry.description, message).toBe(description);
+        expect(result.entry.amountMinor, message).toBe(amountMinor);
+        expect(result.entry.toAccountName, message).toBe("bank");
+        expect(result.entry.fromAccountName, message).toBeNull();
+      }
+    }
+    const expenseCases: Array<[string, string, number]> = [
+      ["sent 2k to Tunde", "Tunde", 200_000],
+      ["sent Tunde 2k", "Tunde", 200_000],
+      ["paid Tunde 2k", "Tunde", 200_000],
+      ["gave Tunde 2k", "Tunde", 200_000],
+    ];
+    for (const [message, description, amountMinor] of expenseCases) {
+      const result = parseTelegramMessage(message);
+      expect(result.type, message).toBe("entry");
+      if (result.type === "entry") {
+        expect(result.entry.kind, message).toBe("expense");
+        expect(result.entry.description, message).toBe(description);
+        expect(result.entry.amountMinor, message).toBe(amountMinor);
+        expect(result.entry.fromAccountName, message).toBe("cash");
+        expect(result.entry.toAccountName, message).toBeNull();
+      }
+    }
+  });
+
+  it("never guess-saves ambiguous or amount-less messages", () => {
+    for (const message of [
+      "chewing gum",
+      "20",
+      "spent money on gum",
+      "received money from Tunde",
+      "for 20",
+      "hello there",
+    ]) {
+      expect(parseTelegramMessage(message).type).toBe("unknown");
     }
   });
 });

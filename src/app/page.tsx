@@ -6,7 +6,6 @@ import { signOut } from "firebase/auth";
 import { doc, setDoc, Timestamp, type DocumentSnapshot } from "firebase/firestore";
 import {
   ArrowDownLeft,
-  ArrowLeftRight,
   ArrowUpRight,
   Briefcase,
   Bus,
@@ -53,14 +52,28 @@ import {
   updateTransaction,
 } from "@/lib/transactions";
 import { transactionsToCsv } from "@/lib/csv";
+import { isClearConfirmed } from "@/lib/reset";
+import { resetLedger } from "@/lib/reset-ledger";
 import { formatMoney, minorToInput, parseAmountToMinor } from "@/lib/money";
 import { currentMonthKey, previousMonthKey, type Period } from "@/lib/summary";
 import { lagosDateKey, lagosDayRange, summariseDay } from "@/lib/day";
+import {
+  displayEntryKind,
+  entryKindLabel,
+  formEntryKindForTransaction,
+  storageKindForFormKind,
+  type DisplayEntryKind,
+  type FormEntryKind,
+} from "@/lib/entry-kind";
+import { categoriesForEntryKind } from "@/lib/category-defaults";
+import {
+  resolveFormOccurredAt,
+  sortTransactionsNewestFirst,
+} from "@/lib/activity-order";
 import type {
   LedgerAccount,
   LedgerCategory,
   MonthlySummary,
-  TransactionKind,
   TransactionRecord,
 } from "@/lib/types";
 
@@ -81,7 +94,7 @@ const CATEGORY_PALETTE = [
   { bg: "#e8e8fb", ink: "#4444b8" },
 ];
 
-function categoryVisual(name: string | undefined, kind: TransactionKind) {
+function categoryVisual(name: string | undefined, kind: DisplayEntryKind) {
   const key = (name ?? "").toLowerCase();
   let Icon = Tag;
   if (/food|drink|eat|restaurant/.test(key)) Icon = UtensilsCrossed;
@@ -93,7 +106,7 @@ function categoryVisual(name: string | undefined, kind: TransactionKind) {
   else if (/salary|pay/.test(key)) Icon = Briefcase;
   else if (/freelance|gig|work/.test(key)) Icon = Laptop;
   else if (kind === "income") Icon = ArrowDownLeft;
-  else if (kind === "transfer") Icon = ArrowLeftRight;
+  else if (kind === "save" || kind === "legacy-move") Icon = PiggyBank;
 
   let hash = 0;
   for (const ch of key || kind) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
@@ -129,7 +142,7 @@ function dayLabel(date: Date) {
 
 type TxForm = {
   id: string | null;
-  kind: TransactionKind;
+  kind: FormEntryKind;
   description: string;
   amount: string;
   categoryId: string;
@@ -177,10 +190,14 @@ export default function Home() {
   const [linkCode, setLinkCode] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [newCategory, setNewCategory] = useState("");
+  const [newCategoryKind, setNewCategoryKind] =
+    useState<"expense" | "income">("expense");
   const [newAccount, setNewAccount] = useState("");
   const [newAccountKind, setNewAccountKind] =
     useState<LedgerAccount["kind"]>("cash");
   const [openingBalance, setOpeningBalance] = useState("");
+  const [clearInput, setClearInput] = useState("");
+  const [clearDone, setClearDone] = useState<string | null>(null);
 
   useEffect(() => {
     if (!loading && !user) router.replace("/login");
@@ -262,6 +279,10 @@ export default function Home() {
     () => new Map(categories.map((c) => [c.id, c])),
     [categories],
   );
+  const accountKindById = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a.kind])),
+    [accounts],
+  );
 
   const totalBalance = activeAccounts.reduce((sum, a) => sum + a.balanceMinor, 0);
   const savedBalance = activeAccounts
@@ -276,16 +297,25 @@ export default function Home() {
     [accounts, todayTransactions, lagosTodayKey],
   );
 
-  const visibleTransactions = transactions.filter(
-    (tx) =>
-      !search ||
-      tx.description.toLowerCase().includes(search.toLowerCase()) ||
-      (tx.categoryId &&
-        categoryById
-          .get(tx.categoryId)
-          ?.name.toLowerCase()
-          .includes(search.toLowerCase())),
-  );
+  // Newest first by actual entry time (occurredAt, then createdAt),
+  // consistently for bot and dashboard entries, search included.
+  const visibleTransactions = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    const filtered = transactions.filter((tx) => {
+      if (!query) return true;
+      const categoryName = tx.categoryId
+        ? categoryById.get(tx.categoryId)?.name
+        : undefined;
+      const accountNames = [tx.fromAccountId, tx.toAccountId]
+        .map((id) => (id ? accountById.get(id)?.name : undefined))
+        .filter(Boolean)
+        .join(" ");
+      return [tx.description, categoryName, accountNames, entryKindLabel(displayEntryKind(tx, accountKindById))]
+        .filter(Boolean)
+        .some((value) => value!.toLowerCase().includes(query));
+    });
+    return sortTransactionsNewestFirst(filtered);
+  }, [transactions, search, categoryById, accountById, accountKindById]);
 
   const grouped = useMemo(() => {
     const groups: Array<{
@@ -326,7 +356,7 @@ export default function Home() {
   function openEditForm(tx: TransactionRecord) {
     setForm({
       id: tx.id,
-      kind: tx.kind,
+      kind: formEntryKindForTransaction(tx, accountKindById),
       description: tx.description,
       amount: minorToInput(tx.amountMinor),
       categoryId: tx.categoryId ?? "",
@@ -335,6 +365,44 @@ export default function Home() {
       date: tx.occurredAt.toISOString().slice(0, 10),
       note: tx.note ?? "",
     });
+  }
+
+  function switchFormKind(kind: FormEntryKind) {
+    if (!form) return;
+    const next: TxForm = { ...form, kind };
+    if (kind === "expense" || kind === "income") {
+      if (!activeCategories.some((c) => c.id === next.categoryId && c.kind === kind)) {
+        next.categoryId = activeCategories.find((c) => c.kind === kind)?.id ?? "";
+      }
+      // Changing kind while editing (e.g. fixing a misclassified entry)
+      // must land on a real account, not an empty select.
+      if (kind === "income" && !accountById.has(next.toAccountId)) {
+        next.toAccountId =
+          activeAccounts.find((a) => a.kind === "bank")?.id ??
+          activeAccounts.find((a) => a.kind !== "savings")?.id ??
+          activeAccounts[0]?.id ??
+          "";
+      }
+      if (kind === "expense" && !accountById.has(next.fromAccountId)) {
+        next.fromAccountId =
+          activeAccounts.find((a) => a.kind === "cash")?.id ??
+          activeAccounts[0]?.id ??
+          "";
+      }
+    }
+    if (kind === "save") {
+      // Save always lands in a savings account.
+      if (accountById.get(next.toAccountId)?.kind !== "savings") {
+        next.toAccountId =
+          activeAccounts.find((a) => a.kind === "savings")?.id ?? next.toAccountId;
+      }
+      if (accountById.get(next.fromAccountId)?.kind === "savings") {
+        next.fromAccountId =
+          activeAccounts.find((a) => a.kind !== "savings")?.id ?? next.fromAccountId;
+      }
+      if (!next.description.trim()) next.description = "Savings";
+    }
+    setForm(next);
   }
 
   async function handleSaveTransaction(event: FormEvent) {
@@ -348,11 +416,21 @@ export default function Home() {
     setBusy(true);
     setError(null);
     try {
+      const previous = form.id
+        ? transactions.find((tx) => tx.id === form.id)
+        : undefined;
+      if (form.id && !previous) {
+        throw new Error("Transaction not found. Refresh and retry.");
+      }
       const input = {
         description: form.description,
         amountMinor,
-        kind: form.kind,
-        categoryId: form.kind === "transfer" ? null : form.categoryId || null,
+        // Save is stored with the existing transfer-to-savings mechanics.
+        kind: storageKindForFormKind(form.kind),
+        categoryId:
+          form.kind === "save" || form.kind === "legacy-move"
+            ? null
+            : form.categoryId || null,
         fromAccountId:
           form.kind === "income" ? null : form.fromAccountId || null,
         toAccountId:
@@ -360,13 +438,13 @@ export default function Home() {
         fromIsSavings:
           accountById.get(form.fromAccountId)?.kind === "savings",
         toIsSavings: accountById.get(form.toAccountId)?.kind === "savings",
-        occurredAt: new Date(`${form.date}T12:00:00`),
+        // Real entry time for today's entries (like the bot), original
+        // timestamp preserved on edits — never an artificial midday stamp.
+        occurredAt: resolveFormOccurredAt(form.date, previous ?? null),
         note: form.note || null,
         source: "web" as const,
       };
-      if (form.id) {
-        const previous = transactions.find((tx) => tx.id === form.id);
-        if (!previous) throw new Error("Transaction not found. Refresh and retry.");
+      if (form.id && previous) {
         await updateTransaction(user.uid, form.id, input, previous, {
           fromIsSavings:
             previous.fromAccountId !== null &&
@@ -476,7 +554,7 @@ export default function Home() {
     try {
       await saveCategory(user.uid, {
         name: newCategory,
-        kind: "expense",
+        kind: newCategoryKind,
         position: categories.length + 1,
       });
       setNewCategory("");
@@ -499,6 +577,32 @@ export default function Home() {
       setNewAccount("");
       setOpeningBalance("");
       await reload();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClearAll() {
+    if (!user || !isClearConfirmed(clearInput)) return;
+    if (
+      !window.confirm(
+        "Delete ALL entries and reset every balance to ₦0? Accounts, categories and your Telegram link stay. This cannot be undone.",
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setClearDone(null);
+    try {
+      const deleted = await resetLedger(user.uid);
+      setClearInput("");
+      setClearDone(
+        `Cleared — ${deleted} ${deleted === 1 ? "entry" : "entries"} deleted, balances are ₦0. Enter your real values now.`,
+      );
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not clear entries.");
     } finally {
       setBusy(false);
     }
@@ -906,7 +1010,7 @@ export default function Home() {
                     or message your Telegram bot like this:
                   </p>
                   <div className="mx-auto mt-4 flex max-w-md flex-wrap justify-center gap-2">
-                    {["bike 100", "pure water 200", "data 1500", "+ freelance 35000"].map(
+                    {["bike 100", "pure water 200", "save 5000", "+ freelance 35000"].map(
                       (example) => (
                         <code
                           key={example}
@@ -929,100 +1033,184 @@ export default function Home() {
             </div>
           ) : (
             <div>
-              {grouped.map((group) => (
-                <div key={group.key}>
-                  <div className="sticky top-16 z-10 flex items-center justify-between border-y border-[var(--line)] bg-[color-mix(in_srgb,var(--surface-2)_92%,transparent)] px-5 py-2 backdrop-blur-sm first:border-t-0 sm:px-6">
-                    <h3 className="text-[13px] font-bold uppercase tracking-wide text-[var(--ink-2)]">
-                      {group.label}
-                    </h3>
-                    <p
-                      className={`text-[13px] font-semibold tabular-nums ${
-                        group.netMinor >= 0
-                          ? "text-[var(--income)]"
-                          : "text-[var(--muted)]"
-                      }`}
-                    >
-                      {group.netMinor > 0 ? "+" : group.netMinor < 0 ? "−" : ""}
-                      {formatMoney(Math.abs(group.netMinor))}
-                    </p>
-                  </div>
-                  <ul className="divide-y divide-[var(--line)]">
-                    {group.items.map((tx) => {
-                      const categoryName = tx.categoryId
-                        ? categoryById.get(tx.categoryId)?.name
-                        : undefined;
-                      const visual = categoryVisual(categoryName, tx.kind);
-                      const Icon = visual.Icon;
-                      const meta =
-                        tx.kind === "transfer"
-                          ? `${accountById.get(tx.fromAccountId ?? "")?.name ?? "?"} → ${accountById.get(tx.toAccountId ?? "")?.name ?? "?"}`
-                          : (categoryName ?? "Uncategorised");
-                      return (
-                        <li
-                          key={tx.id}
-                          className="group flex items-center gap-3 px-5 py-3.5 transition hover:bg-[var(--surface-2)]/60 sm:px-6"
-                        >
-                          <span
-                            className="grid h-11 w-11 shrink-0 place-items-center rounded-full"
-                            style={{ backgroundColor: visual.bg, color: visual.ink }}
-                            aria-hidden="true"
-                          >
-                            <Icon size={19} />
+              <table className="w-full table-fixed border-collapse text-left">
+                <colgroup>
+                  <col className="hidden w-[16%] sm:table-column" />
+                  <col className="w-[56%] sm:w-[29%]" />
+                  <col className="hidden w-[17%] sm:table-column" />
+                  <col className="hidden w-[16%] sm:table-column" />
+                  <col className="w-[22%] sm:w-[15%]" />
+                  <col className="w-[22%] sm:w-[7%]" />
+                </colgroup>
+                <thead className="hidden sm:table-header-group">
+                  <tr className="border-y border-[var(--line)] text-[11px] font-bold uppercase tracking-[0.1em] text-[var(--muted)]">
+                    <th scope="col" className="py-2.5 pl-6 pr-3 font-bold">Date / time</th>
+                    <th scope="col" className="px-3 py-2.5 font-bold">Description</th>
+                    <th scope="col" className="px-3 py-2.5 font-bold">Category</th>
+                    <th scope="col" className="px-3 py-2.5 font-bold">Account</th>
+                    <th scope="col" className="px-3 py-2.5 text-right font-bold">Amount</th>
+                    <th scope="col" className="py-2.5 pl-3 pr-4">
+                      <span className="sr-only">Actions</span>
+                    </th>
+                  </tr>
+                </thead>
+                {grouped.map((group) => (
+                  <tbody key={group.key} className="divide-y divide-[var(--line)]">
+                    <tr>
+                      <th
+                        scope="colgroup"
+                        colSpan={6}
+                        className="sticky top-16 z-10 border-y border-[var(--line)] bg-[color-mix(in_srgb,var(--surface-2)_94%,transparent)] px-5 py-2 backdrop-blur-sm sm:px-6"
+                      >
+                        <span className="flex items-center justify-between gap-3">
+                          <span className="text-[13px] font-bold uppercase tracking-wide text-[var(--ink-2)]">
+                            {group.label}
                           </span>
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-[15px] font-semibold leading-snug">
-                              {tx.description}
-                            </p>
-                            <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[13px] text-[var(--muted)]">
-                              <span>{meta}</span>
-                              {tx.source === "telegram" && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent-ink)]">
-                                  <Send size={10} /> bot
-                                </span>
-                              )}
-                              {tx.note && <span>· {tx.note}</span>}
-                            </p>
-                          </div>
-                          <p
-                            className={`shrink-0 text-[15px] font-bold tabular-nums ${
-                              tx.kind === "income"
+                          <span
+                            className={`text-[13px] font-semibold tabular-nums ${
+                              group.netMinor > 0
                                 ? "text-[var(--income)]"
-                                : tx.kind === "transfer"
-                                  ? "text-[var(--transfer)]"
-                                  : "text-[var(--ink)]"
+                                : "text-[var(--muted)]"
                             }`}
                           >
-                            {tx.kind === "income"
+                            {group.netMinor > 0 ? "+" : group.netMinor < 0 ? "−" : ""}
+                            {formatMoney(Math.abs(group.netMinor))}
+                          </span>
+                        </span>
+                      </th>
+                    </tr>
+                    {group.items.map((tx) => {
+                      const displayKind = displayEntryKind(tx, accountKindById);
+                      const categoryName =
+                        displayKind === "save" || displayKind === "legacy-move"
+                          ? entryKindLabel(displayKind)
+                          : tx.categoryId
+                            ? (categoryById.get(tx.categoryId)?.name ?? "Uncategorised")
+                            : "Uncategorised";
+                      const visual = categoryVisual(
+                        displayKind === "expense" || displayKind === "income"
+                          ? categoryName
+                          : undefined,
+                        displayKind,
+                      );
+                      const Icon = visual.Icon;
+                      const fromName = tx.fromAccountId
+                        ? accountById.get(tx.fromAccountId)?.name
+                        : undefined;
+                      const toName = tx.toAccountId
+                        ? accountById.get(tx.toAccountId)?.name
+                        : undefined;
+                      const accountLabel =
+                        displayKind === "save" || displayKind === "legacy-move"
+                          ? `${fromName ?? "?"} → ${toName ?? "?"}`
+                          : displayKind === "income"
+                            ? (toName ?? "—")
+                            : (fromName ?? "—");
+                      const timeLabel = tx.occurredAt.toLocaleTimeString("en-NG", {
+                        timeZone: "Africa/Lagos",
+                        hour: "numeric",
+                        minute: "2-digit",
+                      });
+                      const dateLabel = tx.occurredAt.toLocaleDateString("en-NG", {
+                        timeZone: "Africa/Lagos",
+                        day: "numeric",
+                        month: "short",
+                      });
+                      return (
+                        <tr
+                          key={tx.id}
+                          className="transition hover:bg-[var(--surface-2)]/60"
+                        >
+                          <td className="hidden py-3 pl-6 pr-3 align-middle sm:table-cell">
+                            <span className="block text-sm font-medium tabular-nums">
+                              {dateLabel}
+                            </span>
+                            <span className="block text-xs tabular-nums text-[var(--muted)]">
+                              {timeLabel}
+                            </span>
+                          </td>
+                          <td className="min-w-0 py-3 pl-5 pr-2 align-middle sm:px-3">
+                            <span className="flex min-w-0 items-center gap-2.5">
+                              <span
+                                className="hidden h-9 w-9 shrink-0 place-items-center rounded-full min-[420px]:grid"
+                                style={{ backgroundColor: visual.bg, color: visual.ink }}
+                                aria-hidden="true"
+                              >
+                                <Icon size={16} />
+                              </span>
+                              <span className="min-w-0">
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <span className="truncate text-[15px] font-semibold leading-snug">
+                                    {tx.description}
+                                  </span>
+                                  {tx.source === "telegram" && (
+                                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent-ink)]">
+                                      <Send size={10} /> bot
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="mt-0.5 block truncate text-[13px] text-[var(--muted)] sm:hidden">
+                                  {categoryName} · {accountLabel} · {timeLabel}
+                                  {tx.note ? ` · ${tx.note}` : ""}
+                                </span>
+                                {tx.note && (
+                                  <span className="mt-0.5 hidden truncate text-[13px] text-[var(--muted)] sm:block">
+                                    {tx.note}
+                                  </span>
+                                )}
+                              </span>
+                            </span>
+                          </td>
+                          <td className="hidden truncate px-3 py-3 align-middle text-sm text-[var(--ink-2)] sm:table-cell">
+                            {categoryName}
+                          </td>
+                          <td className="hidden truncate px-3 py-3 align-middle text-sm text-[var(--ink-2)] sm:table-cell">
+                            {accountLabel}
+                          </td>
+                          <td
+                            className={`whitespace-nowrap px-2 py-3 text-right align-middle text-[15px] font-bold tabular-nums sm:px-3 ${
+                              displayKind === "income"
+                                ? "text-[var(--income)]"
+                                : displayKind === "save"
+                                  ? "text-[var(--savings)]"
+                                  : displayKind === "legacy-move"
+                                    ? "text-[var(--moved)]"
+                                    : "text-[var(--ink)]"
+                            }`}
+                          >
+                            {displayKind === "income"
                               ? "+"
-                              : tx.kind === "expense"
+                              : displayKind === "expense"
                                 ? "−"
                                 : ""}
                             {formatMoney(tx.amountMinor)}
-                          </p>
-                          <div className="flex shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => openEditForm(tx)}
-                              aria-label={`Edit ${tx.description}`}
-                              className="grid h-11 w-9 place-items-center rounded-lg text-[var(--muted)] transition hover:bg-[var(--surface-3)] hover:text-[var(--ink)] active:scale-95"
-                            >
-                              <Pencil size={16} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleDelete(tx)}
-                              aria-label={`Delete ${tx.description}`}
-                              className="grid h-11 w-9 place-items-center rounded-lg text-[var(--muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] active:scale-95"
-                            >
-                              <Trash2 size={16} />
-                            </button>
-                          </div>
-                        </li>
+                          </td>
+                          <td className="py-3 pl-1 pr-3 align-middle sm:pr-4">
+                            <span className="flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => openEditForm(tx)}
+                                aria-label={`Edit ${tx.description}`}
+                                className="grid h-11 w-8 place-items-center rounded-lg text-[var(--muted)] transition hover:bg-[var(--surface-3)] hover:text-[var(--ink)] active:scale-95 sm:w-9"
+                              >
+                                <Pencil size={16} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDelete(tx)}
+                                aria-label={`Delete ${tx.description}`}
+                                className="grid h-11 w-8 place-items-center rounded-lg text-[var(--muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] active:scale-95 sm:w-9"
+                              >
+                                <Trash2 size={16} />
+                              </button>
+                            </span>
+                          </td>
+                        </tr>
                       );
                     })}
-                  </ul>
-                </div>
-              ))}
+                  </tbody>
+                ))}
+              </table>
               {cursor && (
                 <div className="border-t border-[var(--line)] px-5 py-4 text-center">
                   <button
@@ -1119,6 +1307,10 @@ export default function Home() {
 
           <section className="animate-rise rounded-[var(--radius-card)] border border-[var(--line)] bg-[var(--surface)] p-5 shadow-[var(--shadow-card)] sm:p-6" style={{ animationDelay: "260ms" }}>
             <h2 className="text-base font-bold tracking-tight">Accounts</h2>
+            <p className="mt-1 text-[13px] leading-relaxed text-[var(--muted)]">
+              Where your money sits. Expenses leave an account, income lands
+              in one, and Save sets money aside into Savings.
+            </p>
             <ul className="mt-3 divide-y divide-[var(--line)]">
               {activeAccounts.map((account) => {
                 const Icon = accountIcon(account.kind);
@@ -1233,12 +1425,28 @@ export default function Home() {
               })}
             </ul>
             <form onSubmit={handleAddCategory} className="mt-4 flex gap-2">
-              <label className="sr-only" htmlFor="new-category">New expense category</label>
+              <label className="sr-only" htmlFor="new-category-kind">Category type</label>
+              <select
+                id="new-category-kind"
+                value={newCategoryKind}
+                onChange={(e) =>
+                  setNewCategoryKind(e.target.value as "expense" | "income")
+                }
+                className="min-h-11 shrink-0 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 text-sm"
+              >
+                <option value="expense">Expense</option>
+                <option value="income">Income</option>
+              </select>
+              <label className="sr-only" htmlFor="new-category">New category name</label>
               <input
                 id="new-category"
                 value={newCategory}
                 onChange={(e) => setNewCategory(e.target.value)}
-                placeholder="New expense category"
+                placeholder={
+                  newCategoryKind === "income"
+                    ? "New income category"
+                    : "New expense category"
+                }
                 className={inputClass}
               />
               <button
@@ -1250,11 +1458,57 @@ export default function Home() {
               </button>
             </form>
             <p className="mt-3 text-[13px] leading-relaxed text-[var(--muted)]">
-              The bot remembers the last category you used for each
-              description, so repeat entries confirm in one tap.
+              Expense and income have their own categories. The bot
+              remembers the last category you used for each description —
+              separately for money out and money in — so repeat entries
+              confirm in one tap. Save needs no category; it goes into
+              Savings.
             </p>
           </section>
         </div>
+
+        {/* Danger zone: fresh start */}
+        <section
+          aria-label="Clear all entries"
+          className="animate-rise mt-6 rounded-[var(--radius-card)] border border-[var(--danger)]/30 bg-[var(--surface)] p-5 shadow-[var(--shadow-card)] sm:p-6"
+        >
+          <h2 className="text-base font-bold tracking-tight text-[var(--danger)]">
+            Start fresh
+          </h2>
+          <p className="mt-1 max-w-xl text-sm leading-relaxed text-[var(--muted)]">
+            Clear all entries and reset every balance to ₦0, ready for real
+            values. Your accounts, categories and Telegram link are kept.
+            This cannot be undone. Type{" "}
+            <strong className="text-[var(--ink-2)]">CLEAR</strong> to enable
+            the button.
+          </p>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <label className="sr-only" htmlFor="clear-confirm">
+              Type CLEAR to confirm
+            </label>
+            <input
+              id="clear-confirm"
+              value={clearInput}
+              onChange={(e) => setClearInput(e.target.value)}
+              placeholder="Type CLEAR"
+              autoComplete="off"
+              className="min-h-11 w-44 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5 text-[15px] font-semibold uppercase tracking-widest placeholder:font-normal placeholder:normal-case placeholder:tracking-normal"
+            />
+            <button
+              type="button"
+              onClick={() => void handleClearAll()}
+              disabled={busy || !isClearConfirmed(clearInput)}
+              className="min-h-11 rounded-full bg-[var(--danger)] px-5 text-sm font-semibold text-white transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {busy ? "Clearing…" : "Clear all entries"}
+            </button>
+          </div>
+          {clearDone && (
+            <p role="status" className="mt-3 text-sm font-semibold text-[var(--accent-ink)]">
+              {clearDone}
+            </p>
+          )}
+        </section>
 
         <p className="mt-10 text-center text-[13px] text-[var(--muted)]">
           A quiet place to keep track. No noise, no judgement.
@@ -1310,15 +1564,15 @@ export default function Home() {
                 [
                   ["expense", "Expense"],
                   ["income", "Income"],
-                  ["transfer", "Transfer"],
-                ] as Array<[TransactionKind, string]>
+                  ["save", "Save"],
+                ] as Array<[FormEntryKind, string]>
               ).map(([kind, label]) => (
                 <button
                   key={kind}
                   type="button"
                   role="tab"
                   aria-selected={form.kind === kind}
-                  onClick={() => setForm({ ...form, kind })}
+                  onClick={() => switchFormKind(kind)}
                   className={`min-h-11 rounded-full text-sm font-semibold transition ${
                     form.kind === kind
                       ? "bg-[var(--surface)] text-[var(--ink)] shadow-sm"
@@ -1329,6 +1583,16 @@ export default function Home() {
                 </button>
               ))}
             </div>
+
+            <p className="mt-3 text-center text-[13px] text-[var(--muted)]">
+              {form.kind === "expense"
+                ? "Money out — it leaves the account you pick."
+                : form.kind === "income"
+                  ? "Money in — it lands in the account you pick."
+                  : form.kind === "save"
+                    ? "Set money aside into Savings."
+                    : "An older entry that moved money between accounts. Pick Expense, Income or Save above to change it, or save it as it is."}
+            </p>
 
             <div className="mt-5 space-y-4">
               <div>
@@ -1358,15 +1622,17 @@ export default function Home() {
                   placeholder={
                     form.kind === "income"
                       ? "Freelance payment"
-                      : form.kind === "transfer"
-                        ? "Move to savings"
-                        : "Bike to campus"
+                      : form.kind === "save"
+                        ? "Savings"
+                        : form.kind === "legacy-move"
+                          ? "Moved money"
+                          : "Bike to campus"
                   }
                   className={`${inputClass} mt-1.5`}
                 />
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
-                {form.kind !== "transfer" && (
+                {(form.kind === "expense" || form.kind === "income") && (
                   <div>
                     <label className={labelClass} htmlFor="tx-category">
                       Category
@@ -1378,9 +1644,10 @@ export default function Home() {
                       className={`${inputClass} mt-1.5`}
                     >
                       <option value="">No category</option>
-                      {activeCategories
-                        .filter((c) => c.kind === form.kind)
-                        .map((c) => (
+                      {(form.kind === "expense" || form.kind === "income"
+                        ? categoriesForEntryKind(activeCategories, form.kind)
+                        : []
+                      ).map((c) => (
                           <option key={c.id} value={c.id}>
                             {c.name}
                           </option>
@@ -1391,7 +1658,11 @@ export default function Home() {
                 {form.kind !== "income" && (
                   <div>
                     <label className={labelClass} htmlFor="tx-from">
-                      {form.kind === "transfer" ? "From account" : "Paid from"}
+                      {form.kind === "save"
+                        ? "Save from"
+                        : form.kind === "legacy-move"
+                          ? "From account"
+                          : "Paid from"}
                     </label>
                     <select
                       id="tx-from"
@@ -1410,7 +1681,11 @@ export default function Home() {
                 {form.kind !== "expense" && (
                   <div>
                     <label className={labelClass} htmlFor="tx-to">
-                      {form.kind === "transfer" ? "To account" : "Received into"}
+                      {form.kind === "save"
+                        ? "Into savings"
+                        : form.kind === "legacy-move"
+                          ? "To account"
+                          : "Received into"}
                     </label>
                     <select
                       id="tx-to"
@@ -1418,7 +1693,10 @@ export default function Home() {
                       onChange={(e) => setForm({ ...form, toAccountId: e.target.value })}
                       className={`${inputClass} mt-1.5`}
                     >
-                      {activeAccounts.map((a) => (
+                      {(form.kind === "save"
+                        ? activeAccounts.filter((a) => a.kind === "savings")
+                        : activeAccounts
+                      ).map((a) => (
                         <option key={a.id} value={a.id}>
                           {a.name}
                         </option>

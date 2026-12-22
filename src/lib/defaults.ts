@@ -1,28 +1,18 @@
 import { listAccounts, saveAccount } from "./accounts";
 import { listCategories, saveCategory } from "./categories";
-import type { CategoryKind } from "./types";
+import { missingDefaultCategories } from "./category-defaults";
 
 /**
- * Starter accounts/categories for a brand-new user. These are editable
- * labels only — no transactions are ever seeded.
+ * Starter accounts/categories for a brand-new user, plus a
+ * non-destructive backfill: an existing user with no active income
+ * categories (seeded before income options existed) gets the income
+ * starters added on load. Editable labels only — no transactions seeded,
+ * nothing existing is touched or resurrected from archive.
  */
 const DEFAULT_ACCOUNTS: Array<{ name: string; kind: "cash" | "bank" | "savings" }> = [
   { name: "Cash", kind: "cash" },
   { name: "Bank", kind: "bank" },
   { name: "Savings", kind: "savings" },
-];
-
-const DEFAULT_CATEGORIES: Array<{ name: string; kind: CategoryKind }> = [
-  { name: "Food & Drinks", kind: "expense" },
-  { name: "Transport", kind: "expense" },
-  { name: "Data & Airtime", kind: "expense" },
-  { name: "Bills", kind: "expense" },
-  { name: "Shopping", kind: "expense" },
-  { name: "Health", kind: "expense" },
-  { name: "Other", kind: "expense" },
-  { name: "Salary", kind: "income" },
-  { name: "Freelance", kind: "income" },
-  { name: "Other Income", kind: "income" },
 ];
 
 export async function ensureDefaults(userId: string) {
@@ -36,9 +26,11 @@ export async function ensureDefaults(userId: string) {
       await saveAccount(userId, { ...account, openingBalanceMinor: 0 });
     }
   }
-  if (categories.length === 0) {
-    let position = 1;
-    for (const category of DEFAULT_CATEGORIES) {
+  const missing = missingDefaultCategories(categories);
+  if (missing.length > 0) {
+    let position =
+      categories.reduce((max, c) => Math.max(max, c.position), 0) + 1;
+    for (const category of missing) {
       await saveCategory(userId, { ...category, position: position++ });
     }
   }
